@@ -201,7 +201,8 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
                 key=alice_key,
                 config=PluribuSConfig(
                     sbox_width=ENC_CONFIG.get("sbox_width", 3),
-                    rounds=ENC_CONFIG.get("rounds", 1),
+                    rounds=ENC_CONFIG.get("rounds"),
+                    input_mode=ENC_CONFIG.get("input_mode", "minhash"),
                 ),
                 workers=GLOBAL_CONFIG["Workers"],
             )
@@ -347,7 +348,8 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
                 key=eve_key,
                 config=PluribuSConfig(
                     sbox_width=ENC_CONFIG.get("sbox_width", 3),
-                    rounds=ENC_CONFIG.get("rounds", 1),
+                    rounds=ENC_CONFIG.get("rounds"),
+                    input_mode=ENC_CONFIG.get("input_mode", "minhash"),
                 ),
                 workers=GLOBAL_CONFIG["Workers"],
             )
@@ -749,10 +751,10 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
                  elapsed_alice_emb, elapsed_eve_emb, elapsed_align_prep, elapsed_align, elapsed_mapping,
                  elapsed_relevant]
 
-        if not os.path.isfile("./graphMatching/data/benchmark.tsv"):
-            save_tsv([keys], "./graphMatching/data/benchmark.tsv")
-
-        save_tsv([vals], "./graphMatching/data/benchmark.tsv", mode="a")
+        benchmark_path = GLOBAL_CONFIG.get("BenchmarkPath", "./graphMatching/data/benchmark.tsv")
+        os.makedirs(os.path.dirname(os.path.abspath(benchmark_path)), exist_ok=True)
+        rows = [vals] if os.path.isfile(benchmark_path) else [keys, vals]
+        save_tsv(rows, benchmark_path, mode="a")
 
     return success_rate
 
