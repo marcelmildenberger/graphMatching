@@ -52,7 +52,7 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
                "DropFrom"] in supported_drops, "Error: Data must be dropped from one of %s" % (
         (supported_drops))
 
-    supported_encs = ["PluribuS", "BloomFilter", "TabMinHash", "TwoStepHash", "PST", "Heng", "None", None]
+    supported_encs = ["PluribuS", "SAUL", "BloomFilter", "TabMinHash", "TwoStepHash", "PST", "Heng", "None", None]
     assert (ENC_CONFIG["AliceAlgo"] in supported_encs and ENC_CONFIG["EveAlgo"] in supported_encs), "Error: Encoding " \
                                     "method must be one of %s" % ((supported_encs))
 
@@ -206,6 +206,15 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
                 ),
                 workers=GLOBAL_CONFIG["Workers"],
             )
+        elif ENC_CONFIG["AliceAlgo"] == "SAUL":
+            from graphMatching.encoders.saul_encoder import SAULGMAEncoder
+
+            alice_encoder = SAULGMAEncoder(
+                secret=ENC_CONFIG["AliceSecret"],
+                num_hash_func=ENC_CONFIG["SAULNumHash"],
+                length=ENC_CONFIG.get("SAULLength", 1024),
+                workers=GLOBAL_CONFIG["Workers"],
+            )
         else:
             alice_encoder = NonEncoder(ENC_CONFIG["AliceN"])
 
@@ -351,6 +360,15 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
                     rounds=ENC_CONFIG.get("rounds"),
                     input_mode=ENC_CONFIG.get("input_mode", "minhash"),
                 ),
+                workers=GLOBAL_CONFIG["Workers"],
+            )
+        elif ENC_CONFIG["EveAlgo"] == "SAUL":
+            from graphMatching.encoders.saul_encoder import SAULGMAEncoder
+
+            eve_encoder = SAULGMAEncoder(
+                secret=ENC_CONFIG["EveSecret"],
+                num_hash_func=ENC_CONFIG["SAULNumHash"],
+                length=ENC_CONFIG.get("SAULLength", 1024),
                 workers=GLOBAL_CONFIG["Workers"],
             )
         else:
