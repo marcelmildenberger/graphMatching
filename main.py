@@ -203,6 +203,7 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
                     sbox_width=ENC_CONFIG.get("sbox_width", 3),
                     rounds=ENC_CONFIG.get("rounds"),
                     input_mode=ENC_CONFIG.get("input_mode", "minhash"),
+                    round_variant=ENC_CONFIG.get("round_variant", "default"),
                 ),
                 workers=GLOBAL_CONFIG["Workers"],
             )
@@ -359,6 +360,7 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
                     sbox_width=ENC_CONFIG.get("sbox_width", 3),
                     rounds=ENC_CONFIG.get("rounds"),
                     input_mode=ENC_CONFIG.get("input_mode", "minhash"),
+                    round_variant=ENC_CONFIG.get("round_variant", "default"),
                 ),
                 workers=GLOBAL_CONFIG["Workers"],
             )
