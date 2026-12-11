@@ -28,6 +28,9 @@ ___
 | Verbose        | If True, prints detailed status messages                                                                                                                                                                                | True                      |             |
 | MatchingMetric | Similarity metric to be computed on aligned embeddings during bipartite graph matching. Must be available in [scikit learn](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.pairwise_distances.html). | "cosine"                  | Chapter 4.3 |
 | Matching       | Matching algorithm for bipartite graph matching. Must be "MinWeight", "Stable", "Symmetric" or "NearestNeighbor".                                                                                                       | "MinWeight"               | Chapter 4.3 |
+| RandomSeed     | Seed for Python's and NumPy's random number generators, set at the start of ``run``.                                                                                                                                        | 42           |             |
+| BenchmarkPath  | File to which ``BenchMode`` appends its results.                                                                                                                                                                        | "./graphMatching/data/benchmark.tsv" | |
+| PreencodedTsv  | Optional TSV of Alice's PluribuS encodings (encoded bit string in the second-to-last column, UID in the last). If given, Alice's records are not re-encoded. Eve always encodes her own records with ``EveSecret``.       | None         |             |
 | Workers        | Number of cores used in multiprocessing. If >= 1 defines the number of cores. If -1, all available cores are used. If < -1, all available cores except (value-1) ones are used.                                         | -1                        |             |
 | StoreAliceEncs | Stores a pickled dictionary containing UIDs as keys and encodings as values in ``./data/encoded/`` for Alice's (victim) dataset.                                                                                        | False                     |             |
 | StoreEveEncs   | Stores a pickled dictionary containing UIDs as keys and encodings as values in ``./data/encoded/`` for Eve's (attacker) dataset.                                                                                        | False                     |             |
@@ -38,14 +41,29 @@ ___
 
 | Parameter Name | Description                                                                                                        | Default                     | Reference   |
 |----------------|--------------------------------------------------------------------------------------------------------------------|-----------------------------|-------------|
-| AliceAlgo      | Algorithm used for encoding Alice's data. One of "BloomFilter", "TabMinHash", "TwoStepHash" or None (No Encoding). | "TwoStepHash"               | Appendix A  |
+| AliceAlgo      | Algorithm used for encoding Alice's data. One of "PluribuS", "SAUL", "BloomFilter", "TabMinHash", "TwoStepHash" or None (No Encoding). | "TwoStepHash"               | Appendix A  |
 | AliceSecret    | Secret (seed for hash function selection/salt) used when encoding Alice's data. Can be String or Integer.          | "SuperSecretSalt1337"       | Appendix A  |
 | AliceN         | Size of N-grams used for encoding Alice's data.                                                                    | 2                           |             |
 | AliceMetric    | Similarity metric to be computed during similarity graph generation on Alice's data                                | "dice"                      | Chapter 3.1 |
-| EveAlgo        | Algorithm used for encoding Eve's data. One of "BloomFilter", "TabMinHash", "TwoStepHash" or None (No Encoding).   | None                        | Appendix A  |
+| EveAlgo        | Algorithm used for encoding Eve's data. One of "PluribuS", "SAUL", "BloomFilter", "TabMinHash", "TwoStepHash" or None (No Encoding).   | None                        | Appendix A  |
 | EveSecret      | Secret (seed for hash function selection/salt) used when encoding Eve's data. Can be String or Integer.            | "ATotallyDifferentString42" | Appendix A  |
 | EveN           | Size of N-grams used for encoding Eve's data.                                                                      | 2                           |             |
 | EveMetric      | Similarity metric to be computed during similarity graph generation on Eve's data                                  | "dice"                      | Chapter 3.1 |
+
+**Additional Parameters for PluribuS and SAUL Encoding**
+
+``main.py`` imports this repository as the package ``graphMatching``: run the attack from the directory that
+contains it, together with the PluribuS modules (``PluribuS.py``, ``pluribus_helpers``) and, for SAUL,
+[BreakingBAD](https://github.com/SchaeferJ/BreakingBAD). Caches and results are written to ``./graphMatching/data/``.
+Alice and Eve use the same values; only their secrets differ.
+
+| Parameter Name | Description                                                                                       | Default    |
+|----------------|---------------------------------------------------------------------------------------------------|------------|
+| sbox_width     | PluribuS: S-box width b.                                                                          | 3          |
+| rounds         | PluribuS: number of rounds; 0 releases the complemented MinHash input, None means one round.    | None       |
+| input_mode     | PluribuS: input encoding, "minhash" (1,080 bits) or "incidence" (2,592 bits).                     | "minhash"  |
+| SAULNumHash    | SAUL: number of hash functions k.                                                                 | (required) |
+| SAULLength     | SAUL: length of the encoding in bits.                                                             | 1024       |
 
 **Additional Parameters for Bloom Filter Encoding**
 

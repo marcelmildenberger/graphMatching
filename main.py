@@ -1,5 +1,6 @@
 import os
 import string
+import csv
 
 import hickle as hkl
 import pickle
@@ -8,25 +9,33 @@ import time
 
 import numpy as np
 
-from hashlib import md5
+from graphMatching.aligners.closed_form_procrustes import ProcrustesAligner
+from graphMatching.aligners.wasserstein_procrustes import WassersteinAligner
+from graphMatching.embedders.node2vec import N2VEmbedder
+from graphMatching.embedders.netmf import NetMFEmbedder
+from graphMatching.encoders.bf_encoder import BFEncoder
+from graphMatching.encoders.tmh_encoder import TMHEncoder
+from graphMatching.encoders.tsh_encoder import TSHEncoder
+from graphMatching.encoders.pluribus_encoder import PluribuSGMAEncoder
+from pluribus_helpers.config import PluribuSConfig
+from graphMatching.encoders.non_encoder import NonEncoder
+from graphMatching.gma_version import (
+    GMA_HARNESS_VERSION,
+    attack_cache_hashes,
+    eve_precomputed_vectors,
+    seed_gma_runtime,
+)
+from graphMatching.matchers.bipartite import GaleShapleyMatcher, SymmetricMatcher, MinWeightMatcher
 
-from aligners.closed_form_procrustes import ProcrustesAligner
-from aligners.wasserstein_procrustes import WassersteinAligner
-from embedders.node2vec import N2VEmbedder
-from embedders.netmf import NetMFEmbedder
-from encoders.bf_encoder import BFEncoder
-from encoders.tmh_encoder import TMHEncoder
-from encoders.tsh_encoder import TSHEncoder
-from encoders.non_encoder import NonEncoder
-from encoders.pst_encoder import PSTEncoder
-from matchers.bipartite import GaleShapleyMatcher, SymmetricMatcher, MinWeightMatcher
-
-from matchers.spatial import NNMatcher
-from utils import *
+from graphMatching.matchers.spatial import NNMatcher
+from graphMatching.utils import *
 
 
 def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
-
+    # Keep the historical public function signature while making every random
+    # split, sample, and stochastic helper reproducible for campaign jobs.
+    random_seed = int(GLOBAL_CONFIG.get("RandomSeed", 42))
+    seed_gma_runtime(random_seed)
 
     # Sanity Check: Ensure that valid options were specified by the user
     supported_matchings = ["MinWeight", "Stable", "Symmetric", "NearestNeighbor"]
@@ -43,70 +52,67 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
                "DropFrom"] in supported_drops, "Error: Data must be dropped from one of %s" % (
         (supported_drops))
 
-    supported_encs = ["BloomFilter", "TabMinHash", "TwoStepHash", "PST", "Heng", "None", None]
+    supported_encs = ["PluribuS", "SAUL", "BloomFilter", "TabMinHash", "TwoStepHash", "PST", "Heng", "None", None]
     assert (ENC_CONFIG["AliceAlgo"] in supported_encs and ENC_CONFIG["EveAlgo"] in supported_encs), "Error: Encoding " \
                                     "method must be one of %s" % ((supported_encs))
 
     if GLOBAL_CONFIG["BenchMode"]:
         start_total = time.time()
 
-    # Compute hashes of configuration to store/load data and thus avoid redundant computations.
-    # Using MD5 because Python's native hash() is not stable across processes
-    if GLOBAL_CONFIG["DropFrom"] == "Alice":
-
-        eve_enc_hash = md5(
-            ("%s-%s-DropAlice" % (str(ENC_CONFIG), GLOBAL_CONFIG["Data"])).encode()).hexdigest()
-        alice_enc_hash = md5(
-            ("%s-%s-%s-DropAlice" % (str(ENC_CONFIG), GLOBAL_CONFIG["Data"],
-                                     GLOBAL_CONFIG["Overlap"])).encode()).hexdigest()
-
-        eve_emb_hash = md5(
-            ("%s-%s-%s-DropAlice" % (str(EMB_CONFIG), str(ENC_CONFIG), GLOBAL_CONFIG["Data"])).encode()).hexdigest()
-
-        alice_emb_hash = md5(("%s-%s-%s-%s-DropAlice" % (str(EMB_CONFIG), str(ENC_CONFIG), GLOBAL_CONFIG["Data"],
-                                                         GLOBAL_CONFIG["Overlap"])).encode()).hexdigest()
-    elif GLOBAL_CONFIG["DropFrom"] == "Eve":
-
-        eve_enc_hash = md5(
-            ("%s-%s-%s-DropEve" % (str(ENC_CONFIG), GLOBAL_CONFIG["Data"],
-                                   GLOBAL_CONFIG["Overlap"])).encode()).hexdigest()
-
-        alice_enc_hash = md5(("%s-%s-DropEve" % (str(ENC_CONFIG), GLOBAL_CONFIG["Data"])).encode()).hexdigest()
-
-        eve_emb_hash = md5(("%s-%s-%s-%s-DropEve" % (str(EMB_CONFIG), str(ENC_CONFIG), GLOBAL_CONFIG["Data"],
-                                                     GLOBAL_CONFIG["Overlap"])).encode()).hexdigest()
-
-        alice_emb_hash = md5(("%s-%s-%s-DropEve" % (str(EMB_CONFIG), str(ENC_CONFIG),
-                                                    GLOBAL_CONFIG["Data"])).encode()).hexdigest()
-    else:
-        eve_enc_hash = md5(
-            ("%s-%s-%s-DropBoth" % (str(ENC_CONFIG), GLOBAL_CONFIG["Data"],
-                                    GLOBAL_CONFIG["Overlap"])).encode()).hexdigest()
-
-        alice_enc_hash = md5(
-            ("%s-%s-%s-DropBoth" % (str(ENC_CONFIG), GLOBAL_CONFIG["Data"],
-                                    GLOBAL_CONFIG["Overlap"])).encode()).hexdigest()
-
-        eve_emb_hash = md5(("%s-%s-%s-%s-DropBoth" % (str(EMB_CONFIG), str(ENC_CONFIG), GLOBAL_CONFIG["Data"],
-                                                      GLOBAL_CONFIG["Overlap"])).encode()).hexdigest()
-
-        alice_emb_hash = md5(("%s-%s-%s-%s-DropBoth" % (str(EMB_CONFIG), str(ENC_CONFIG), GLOBAL_CONFIG["Data"],
-                                                        GLOBAL_CONFIG["Overlap"])).encode()).hexdigest()
+    # Salt graph/embedding caches with the harness version so behavioral fixes
+    # cannot load artifacts produced by an older attack implementation.
+    eve_enc_hash, alice_enc_hash, eve_emb_hash, alice_emb_hash = attack_cache_hashes(
+        GLOBAL_CONFIG,
+        ENC_CONFIG,
+        EMB_CONFIG,
+    )
 
     ##############################################
     #    ENCODING/SIMILARITY GRAPH GENERATION    #
     ##############################################
 
+    # Optional: load pre-encoded vectors (produced by encode_tsv) to avoid re-encoding
+    preencoded_path = GLOBAL_CONFIG.get("PreencodedTsv")
+    preencoded_vectors = None
+    if preencoded_path and os.path.isfile(preencoded_path):
+        tmp = {}
+        with open(preencoded_path, newline="") as f:
+            reader = csv.reader(f, delimiter="\t")
+            header = next(reader, None)
+            # Assume encoded_vector is penultimate column, uid last column
+            for row in reader:
+                if len(row) < 2:
+                    continue
+                uid = row[-1]
+                bitstr = row[-2]
+                vec = np.fromiter((c == "1" for c in bitstr), dtype=np.uint8, count=len(bitstr))
+                tmp[uid] = vec
+        preencoded_vectors = tmp
+
+    def lookup_preencoded(uids):
+        if preencoded_vectors is None:
+            return None
+        vecs = []
+        for u in uids:
+            v = preencoded_vectors.get(str(u))
+            if v is None:
+                return None
+            vecs.append(v)
+        try:
+            return np.stack(vecs).astype(np.uint8)
+        except Exception:
+            return None
+
     # Check if Alice's data has been encoded before. If yes, load stored data.
     alice_skip_thresholding = False
 
-    if os.path.isfile("./data/encoded/alice-%s.h5" % alice_enc_hash):
+    if os.path.isfile("./graphMatching/data/encoded/alice-%s.h5" % alice_enc_hash):
         if GLOBAL_CONFIG["Verbose"]:
             print("Found stored data for Alice's encoded records")
 
         # Loads the pairwise similarities of the encoded records from disk. Similarities are stored as single-precision
         # floats to save memory.
-        alice_enc = hkl.load("./data/encoded/alice-%s.h5" % alice_enc_hash).astype(np.float32)
+        alice_enc = hkl.load("./graphMatching/data/encoded/alice-%s.h5" % alice_enc_hash).astype(np.float32)
         # First row contains the number of records initially present in Alice's dataset. This is explicitly stored to
         # avoid re-calculating it from the pairwise similarities.
         # Extract the value and omit first row.
@@ -115,7 +121,7 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
         # If records were dropped from both datasets, we load the number of overlapping records. This is required
         # to correctly compute the success rate later on
         if GLOBAL_CONFIG["DropFrom"] == "Both":
-            with open("./data/encoded/overlap-%s.pck" % alice_enc_hash, "rb") as f:
+            with open("./graphMatching/data/encoded/overlap-%s.pck" % alice_enc_hash, "rb") as f:
                 overlap_count = pickle.load(f)
 
         # Set duration of encoding to -1 to indicate that stored records were used (Only relevant when benchmarking)
@@ -132,7 +138,7 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
         if GLOBAL_CONFIG["DropFrom"] == "Both":
             # Compute the maximum number of overlapping records possible for the given dataset size and overlap
             overlap_count = int(-(GLOBAL_CONFIG["Overlap"] * len(alice_data) / (GLOBAL_CONFIG["Overlap"] - 2)))
-            with open("./data/encoded/overlap-%s.pck" % alice_enc_hash, "wb") as f:
+            with open("./graphMatching/data/encoded/overlap-%s.pck" % alice_enc_hash, "wb") as f:
                 pickle.dump(overlap_count, f, protocol=5)
             # Randomly select the overlapping records from the set of available records (all records in the data)
             available = list(range(len(alice_data)))
@@ -184,9 +190,31 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
                                     ENC_CONFIG["AliceRandMode"], secret=ENC_CONFIG["AliceSecret"],
                                     verbose=GLOBAL_CONFIG["Verbose"], workers=GLOBAL_CONFIG["Workers"])
         elif ENC_CONFIG["AliceAlgo"] in ["PST", "Heng"]:
+            from graphMatching.encoders.pst_encoder import PSTEncoder
+
             alice_encoder = PSTEncoder(ENC_CONFIG["AlicePSTK"], ENC_CONFIG["AlicePSTL"], ENC_CONFIG["AlicePSTP"],
                                        charset=ENC_CONFIG["AliceCharset"], verbose=GLOBAL_CONFIG["Verbose"],
                                        workers=GLOBAL_CONFIG["Workers"])
+        elif ENC_CONFIG["AliceAlgo"] == "PluribuS":
+            alice_key = ENC_CONFIG.get("AliceSecret", 5)
+            alice_encoder = PluribuSGMAEncoder(
+                key=alice_key,
+                config=PluribuSConfig(
+                    sbox_width=ENC_CONFIG.get("sbox_width", 3),
+                    rounds=ENC_CONFIG.get("rounds"),
+                    input_mode=ENC_CONFIG.get("input_mode", "minhash"),
+                ),
+                workers=GLOBAL_CONFIG["Workers"],
+            )
+        elif ENC_CONFIG["AliceAlgo"] == "SAUL":
+            from graphMatching.encoders.saul_encoder import SAULGMAEncoder
+
+            alice_encoder = SAULGMAEncoder(
+                secret=ENC_CONFIG["AliceSecret"],
+                num_hash_func=ENC_CONFIG["SAULNumHash"],
+                length=ENC_CONFIG.get("SAULLength", 1024),
+                workers=GLOBAL_CONFIG["Workers"],
+            )
         else:
             alice_encoder = NonEncoder(ENC_CONFIG["AliceN"])
 
@@ -195,8 +223,18 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
 
         # Encode Alice's data and compute pairwise similarities of the encodings.
         # Result is a Float32 Numpy-Array of form [(UID1, UID2, Sim),...]
-        alice_enc = alice_encoder.encode_and_compare(alice_data, alice_uids, metric=ENC_CONFIG["AliceMetric"], sim=True,
-                                                        store_encs=GLOBAL_CONFIG["SaveAliceEncs"])
+        pre_alice = lookup_preencoded(alice_uids)
+        alice_encode_kwargs = {}
+        if ENC_CONFIG["AliceAlgo"] == "PluribuS":
+            alice_encode_kwargs["precomputed_encs"] = pre_alice
+        alice_enc = alice_encoder.encode_and_compare(
+            alice_data,
+            alice_uids,
+            metric=ENC_CONFIG["AliceMetric"],
+            sim=True,
+            store_encs=GLOBAL_CONFIG["SaveAliceEncs"],
+            **alice_encode_kwargs,
+        )
 
         # Check if all similarities are zero. If yes, set them to 0.5 as the attack could not run otherwise
         # (Probability of visiting a node would always be zero.)
@@ -214,7 +252,7 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
 
         # Optionally export the pairwise similarities of the encodings as a human-readable edgelist (Tab separated)
         if GLOBAL_CONFIG["DevMode"]:
-            np.savetxt("dev/alice.edg", alice_enc, delimiter="\t", fmt=["%1.0f", "%1.0f", "%1.16f"])
+            np.savetxt("./graphMatching/dev/alice.edg", alice_enc, delimiter="\t", fmt=["%1.0f", "%1.0f", "%1.16f"])
 
         if GLOBAL_CONFIG["Verbose"]:
             print("Done encoding Alice's data")
@@ -223,7 +261,7 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
         # Uses HDF Format for increased performance.
         # TODO: np.vstack tends to be slow for large arrays. Maybe replace with something faster/save in own file
         hkl.dump(np.vstack([np.array([-1, -1, n_alice]).astype(np.float32), alice_enc]),
-                 "./data/encoded/alice-%s.h5" % alice_enc_hash, mode='w')
+                 "./graphMatching/data/encoded/alice-%s.h5" % alice_enc_hash, mode='w')
 
     if GLOBAL_CONFIG["Verbose"]:
         print("Computing Thresholds and subsetting data for Alice")
@@ -246,13 +284,13 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
     # Check if Eve's data has been encoded before. If yes, load stored data.
     eve_skip_thresholding = False
 
-    if os.path.isfile("./data/encoded/eve-%s.h5" % eve_enc_hash):
+    if os.path.isfile("./graphMatching/data/encoded/eve-%s.h5" % eve_enc_hash):
         if GLOBAL_CONFIG["Verbose"]:
             print("Found stored data for Eve's encoded records")
 
         # Loads the pairwise similarities of the encoded records from disk. Similarities are stored as single-precision
         # floats to save memory.
-        eve_enc = hkl.load("./data/encoded/eve-%s.h5" % eve_enc_hash).astype(np.float32)
+        eve_enc = hkl.load("./graphMatching/data/encoded/eve-%s.h5" % eve_enc_hash).astype(np.float32)
         # First row contains the number of records initially present in Eve's dataset. This is explicitly stored to
         # avoid re-calculating it from the pairwise similarities.
         # Extract the value and omit first row.
@@ -307,10 +345,32 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
             eve_encoder = TSHEncoder(ENC_CONFIG["EveNHashFunc"], ENC_CONFIG["EveNHashCol"], ENC_CONFIG["EveN"],
                                     ENC_CONFIG["EveRandMode"], secret=ENC_CONFIG["EveSecret"],
                                     verbose=GLOBAL_CONFIG["Verbose"], workers=GLOBAL_CONFIG["Workers"])
-        elif ENC_CONFIG["AliceAlgo"] in ["PST", "Heng"]:
+        elif ENC_CONFIG["EveAlgo"] in ["PST", "Heng"]:
+            from graphMatching.encoders.pst_encoder import PSTEncoder
+
             eve_encoder = PSTEncoder(ENC_CONFIG["EvePSTK"], ENC_CONFIG["EvePSTL"], ENC_CONFIG["EvePSTP"],
                                        charset=ENC_CONFIG["EveCharset"], verbose=GLOBAL_CONFIG["Verbose"],
                                        workers=GLOBAL_CONFIG["Workers"])
+        elif ENC_CONFIG["EveAlgo"] == "PluribuS":
+            eve_key = ENC_CONFIG.get("EveSecret", 10)
+            eve_encoder = PluribuSGMAEncoder(
+                key=eve_key,
+                config=PluribuSConfig(
+                    sbox_width=ENC_CONFIG.get("sbox_width", 3),
+                    rounds=ENC_CONFIG.get("rounds"),
+                    input_mode=ENC_CONFIG.get("input_mode", "minhash"),
+                ),
+                workers=GLOBAL_CONFIG["Workers"],
+            )
+        elif ENC_CONFIG["EveAlgo"] == "SAUL":
+            from graphMatching.encoders.saul_encoder import SAULGMAEncoder
+
+            eve_encoder = SAULGMAEncoder(
+                secret=ENC_CONFIG["EveSecret"],
+                num_hash_func=ENC_CONFIG["SAULNumHash"],
+                length=ENC_CONFIG.get("SAULLength", 1024),
+                workers=GLOBAL_CONFIG["Workers"],
+            )
         else:
             eve_encoder = NonEncoder(ENC_CONFIG["EveN"])
 
@@ -320,8 +380,20 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
         # Encode Alice's data and compute pairwise similarities of the encodings.
         # Result is a Float32 Numpy-Array of form [(UID1, UID2, Sim),...]
 
-        eve_enc = eve_encoder.encode_and_compare(eve_data, eve_uids, metric=ENC_CONFIG["EveMetric"], sim=True,
-                                                 store_encs=GLOBAL_CONFIG["SaveEveEncs"])
+        # PreencodedTsv is Alice's released view. Eve must encode her auxiliary
+        # records independently with EveSecret instead of reusing Alice's bits.
+        pre_eve = eve_precomputed_vectors(eve_uids, lookup_preencoded)
+        eve_encode_kwargs = {}
+        if ENC_CONFIG["EveAlgo"] == "PluribuS":
+            eve_encode_kwargs["precomputed_encs"] = pre_eve
+        eve_enc = eve_encoder.encode_and_compare(
+            eve_data,
+            eve_uids,
+            metric=ENC_CONFIG["EveMetric"],
+            sim=True,
+            store_encs=GLOBAL_CONFIG["SaveEveEncs"],
+            **eve_encode_kwargs,
+        )
 
         # Check if all similarities are zero. If yes, set them to 0.5 as the attack could not run otherwise
         # (Probability of visiting a node would always be zero.)
@@ -339,7 +411,7 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
 
         # Optionally export the pairwise similarities of the encodings as a human-readable edgelist (Tab separated)
         if GLOBAL_CONFIG["DevMode"]:
-            np.savetxt("dev/eve.edg", eve_enc, delimiter="\t", fmt=["%1.0f", "%1.0f", "%1.16f"])
+            np.savetxt("./graphMatching/dev/eve.edg", eve_enc, delimiter="\t", fmt=["%1.0f", "%1.0f", "%1.16f"])
 
         if GLOBAL_CONFIG["Verbose"]:
             print("Done encoding Eve's data")
@@ -348,7 +420,7 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
         # Uses HDF Format for increased performance.
         # TODO: np.vstack tends to be slow for large arrays. Maybe replace with something faster/save in own file
         hkl.dump(np.vstack([np.array([-1, -1, n_eve]).astype(np.float32), eve_enc]),
-                 "./data/encoded/eve-%s.h5" % eve_enc_hash, mode='w')
+                 "./graphMatching/data/encoded/eve-%s.h5" % eve_enc_hash, mode='w')
 
     if GLOBAL_CONFIG["Verbose"]:
         print("Computing Thresholds and subsetting data for Eve")
@@ -379,15 +451,15 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
         start_alice_emb = time.time()
 
     # Check if data has been embedded before. If yes, load stored embeddings from disk.
-    if os.path.isfile("./data/embeddings/alice-%s.h5" % alice_emb_hash):
+    if os.path.isfile("./graphMatching/data/embeddings/alice-%s.h5" % alice_emb_hash):
         if GLOBAL_CONFIG["Verbose"]:
             print("Found stored data for Alice's embeddings")
 
         # If embeddings are present, load them
-        alice_embeddings = hkl.load("./data/embeddings/alice-%s.h5" % alice_emb_hash).astype(np.float32)
+        alice_embeddings = hkl.load("./graphMatching/data/embeddings/alice-%s.h5" % alice_emb_hash).astype(np.float32)
 
         # Loads the UIDs of the embeddings
-        with open("./data/embeddings/alice_uids-%s.pck" % alice_emb_hash, "rb") as f:
+        with open("./graphMatching/data/embeddings/alice_uids-%s.pck" % alice_emb_hash, "rb") as f:
             alice_uids = pickle.load(f)
 
         # Set embedding duration to -1 to inidicate that pre-computed embeddings were used.
@@ -407,7 +479,7 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
         if EMB_CONFIG["Algo"] == "Node2Vec":
             # PecanPy expects an edgelist on disk: Save similarities to edgelist format
             # TODO: Check if we can somehow pass the data directly to PecanPy
-            np.savetxt("data/edgelists/alice.edg", alice_enc, delimiter="\t", fmt=["%1.0f", "%1.0f", "%1.16f"])
+            np.savetxt("./graphMatching/data/edgelists/alice.edg", alice_enc, delimiter="\t", fmt=["%1.0f", "%1.0f", "%1.16f"])
 
             alice_embedder = N2VEmbedder(walk_length=EMB_CONFIG["AliceWalkLen"], n_walks=EMB_CONFIG["AliceNWalks"],
                                          p=EMB_CONFIG["AliceP"], q=EMB_CONFIG["AliceQ"],
@@ -415,7 +487,7 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
                                          context_size=EMB_CONFIG["AliceContext"], epochs=EMB_CONFIG["AliceEpochs"],
                                          seed=EMB_CONFIG["AliceSeed"], workers=GLOBAL_CONFIG["Workers"],
                                          verbose=GLOBAL_CONFIG["Verbose"])
-            alice_embedder.train("./data/edgelists/alice.edg")
+            alice_embedder.train("././graphMatching/data/edgelists/alice.edg")
         #elif EMB_CONFIG["Explicit"] == "Node2Vec":
         else:
             alice_embedder = NetMFEmbedder(EMB_CONFIG["AliceDim"], EMB_CONFIG["AliceContext"],
@@ -443,8 +515,8 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
         del alice_embedder
 
         # Save Embeddings and UIDs to disk (rows in embedding matrix are ordered according to the uids)
-        hkl.dump(alice_embeddings, "./data/embeddings/alice-%s.h5" % alice_emb_hash, mode='w')
-        with open("./data/embeddings/alice_uids-%s.pck" % alice_emb_hash, "wb") as f:
+        hkl.dump(alice_embeddings, "./graphMatching/data/embeddings/alice-%s.h5" % alice_emb_hash, mode='w')
+        with open("./graphMatching/data/embeddings/alice_uids-%s.pck" % alice_emb_hash, "wb") as f:
             pickle.dump(alice_uids, f, protocol=5)
 
     # Create a dictionary that maps UIDs to their respective row index (Only used if alignment using ground truth is
@@ -452,15 +524,15 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
     alice_indexdict = dict(zip(alice_uids, range(len(alice_uids))))
 
     # Check if Eve's data has been embedded before. If yes, load stored embeddings from disk.
-    if os.path.isfile("./data/embeddings/eve-%s.h5" % eve_emb_hash):
+    if os.path.isfile("./graphMatching/data/embeddings/eve-%s.h5" % eve_emb_hash):
         if GLOBAL_CONFIG["Verbose"]:
             print("Found stored data for Eve's embeddings")
 
         # If embeddings are present, load them. Single precision floats to save memory.
-        eve_embeddings = hkl.load("./data/embeddings/eve-%s.h5" % eve_emb_hash).astype(np.float32)
+        eve_embeddings = hkl.load("./graphMatching/data/embeddings/eve-%s.h5" % eve_emb_hash).astype(np.float32)
 
         # Loads the UIDs of the embeddings
-        with open("./data/embeddings/eve_uids-%s.pck" % eve_emb_hash, "rb") as f:
+        with open("./graphMatching/data/embeddings/eve_uids-%s.pck" % eve_emb_hash, "rb") as f:
             eve_uids = pickle.load(f)
 
         # Set embedding duration to -1 to inidicate that pre-computed embeddings were used.
@@ -485,14 +557,14 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
             # PecanPy expects an edgelist on disk: Save similarities to edgelist format
             # TODO: Check if we can somehow pass the data directly to PecanPy
 
-            np.savetxt("data/edgelists/eve.edg", eve_enc, delimiter="\t", fmt=["%1.0f", "%1.0f", "%1.16f"])
+            np.savetxt("./graphMatching/data/edgelists/eve.edg", eve_enc, delimiter="\t", fmt=["%1.0f", "%1.0f", "%1.16f"])
 
             eve_embedder = N2VEmbedder(walk_length=EMB_CONFIG["EveWalkLen"], n_walks=EMB_CONFIG["EveNWalks"],
                                        p=EMB_CONFIG["EveP"], q=EMB_CONFIG["EveQ"], dim_embeddings=EMB_CONFIG["EveDim"],
                                        context_size=EMB_CONFIG["EveContext"], epochs=EMB_CONFIG["EveEpochs"],
                                        seed=EMB_CONFIG["EveSeed"], workers=GLOBAL_CONFIG["Workers"],
                                        verbose=GLOBAL_CONFIG["Verbose"])
-            eve_embedder.train("./data/edgelists/eve.edg")
+            eve_embedder.train("././graphMatching/data/edgelists/eve.edg")
         else:
             eve_embedder = NetMFEmbedder(EMB_CONFIG["EveDim"], EMB_CONFIG["EveContext"],
                                          EMB_CONFIG["EveNegative"],
@@ -517,8 +589,8 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
         del eve_embedder
 
         # Save Embeddings and UIDs to disk (rows in embedding matrix are ordered according to the uids)
-        hkl.dump(eve_embeddings, "./data/embeddings/eve-%s.h5" % eve_emb_hash, mode='w')
-        with open("./data/embeddings/eve_uids-%s.pck" % eve_emb_hash, "wb") as f:
+        hkl.dump(eve_embeddings, "./graphMatching/data/embeddings/eve-%s.h5" % eve_emb_hash, mode='w')
+        with open("./graphMatching/data/embeddings/eve_uids-%s.pck" % eve_emb_hash, "wb") as f:
             pickle.dump(eve_uids, f, protocol=5)
 
     # Create a dictionary that maps UIDs to their respective row index (Only used if alignment using ground truth is
@@ -697,12 +769,12 @@ def run(GLOBAL_CONFIG, ENC_CONFIG, EMB_CONFIG, ALIGN_CONFIG):
                  elapsed_alice_emb, elapsed_eve_emb, elapsed_align_prep, elapsed_align, elapsed_mapping,
                  elapsed_relevant]
 
-        if not os.path.isfile("data/benchmark.tsv"):
-            save_tsv([keys], "data/benchmark.tsv")
+        benchmark_path = GLOBAL_CONFIG.get("BenchmarkPath", "./graphMatching/data/benchmark.tsv")
+        os.makedirs(os.path.dirname(os.path.abspath(benchmark_path)), exist_ok=True)
+        rows = [vals] if os.path.isfile(benchmark_path) else [keys, vals]
+        save_tsv(rows, benchmark_path, mode="a")
 
-        save_tsv([vals], "data/benchmark.tsv", mode="a")
-
-    return mapping
+    return success_rate
 
 
 if __name__ == "__main__":
@@ -728,6 +800,9 @@ if __name__ == "__main__":
         "AliceSecret": "SuperSecretSalt1337",
         "AliceN": 2,
         "AliceMetric": "dice",
+        # PluribuS PS parameters (used only when AliceAlgo/EveAlgo is "PluribuS")
+        "sbox_width": 3,
+        "rounds": 1,
         "EveAlgo": None,
         "EveSecret": "ATotallyDifferentString42",
         "EveN": 2,
